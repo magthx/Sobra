@@ -6,6 +6,8 @@ English | [Español](README.es.md) | [简体中文](README.zh-CN.md)
 
 Finds the dev processes that outlived whatever started them (MCP servers, dev servers, headless browsers, agent shells) and stops the ones you choose. Works on Windows, Linux and macOS.
 
+![sobra listing two leftover processes and stopping them](assets/demo.gif)
+
 ## Install
 
 Download the archive for your system from the [latest release](https://github.com/magthx/Sobra/releases/latest), extract it and run `sobra`.

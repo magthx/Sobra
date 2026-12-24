@@ -6,6 +6,8 @@
 
 找出在启动者退出后仍然存活的开发进程（MCP 服务器、开发服务器、无头浏览器、智能体的 shell），并停止你选中的进程。支持 Windows、Linux 和 macOS。
 
+![sobra 列出两个残留进程并停止它们](assets/demo.gif)
+
 ## 安装
 
 从[最新版本](https://github.com/magthx/Sobra/releases/latest)下载适用于你系统的压缩包，解压后运行 `sobra`。

@@ -6,6 +6,8 @@
 
 Encuentra los procesos de desarrollo que sobrevivieron a quien los inició (servidores MCP, servidores de desarrollo, navegadores headless, shells de agentes) y detiene los que tú elijas. Funciona en Windows, Linux y macOS.
 
+![sobra muestra dos procesos abandonados y los detiene](assets/demo.gif)
+
 ## Instalación
 
 Descarga el archivo para tu sistema desde la [última versión](https://github.com/magthx/Sobra/releases/latest), extráelo y ejecuta `sobra`.
