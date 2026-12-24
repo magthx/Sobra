@@ -6,7 +6,18 @@ Finds the dev processes that outlived whatever started them (MCP servers, dev se
 
 ## Install
 
-Needs [Rust](https://rustup.rs).
+Download the archive for your system from the [latest release](https://github.com/magthx/Sobra/releases/latest), extract it and run `sobra`.
+
+| System | Archive |
+|---|---|
+| Windows x64 | `sobra-x86_64-pc-windows-msvc.zip` |
+| Linux x64 | `sobra-x86_64-unknown-linux-musl.tar.gz` |
+| macOS, Apple silicon | `sobra-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `sobra-x86_64-apple-darwin.tar.gz` |
+
+`SHA256SUMS` in the release lists the checksum of each archive. The binaries are not code-signed: Windows SmartScreen may warn, and on macOS you may need `xattr -d com.apple.quarantine sobra`.
+
+Or build it with [Rust](https://rustup.rs):
 
 ```
 cargo install --git https://github.com/magthx/Sobra --locked

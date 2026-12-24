@@ -2,7 +2,7 @@
 import os, re, shutil, signal, subprocess as sp, sys, tempfile, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SOBRA = os.path.join(ROOT, "target", "release", "sobra")
+SOBRA = os.environ.get("SOBRA") or os.path.join(ROOT, "target", "release", "sobra")
 H = tempfile.mkdtemp(prefix="sobra prueba ")
 NODE, PY = shutil.which("node"), sys.executable
 for var in ["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SANDBOX", "GEMINI_CLI", "CURSOR_AGENT", "OPENCODE", "COPILOT_CLI"]:
