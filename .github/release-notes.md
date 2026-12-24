@@ -1,3 +1,3 @@
-**Fixes a serious bug in 0.2.0:** an application that lost its parent by design, such as `explorer.exe`, could be listed as a leftover because of something running under it, and `sobra stop` would have closed its whole tree. Only dev processes and headless browsers can head a tree now. Everyone on 0.2.0 should update.
+**Clearer output:** a summary line, a table with headers, color, and a final count when stopping. Color is off when redirected or with `NO_COLOR`. Also fixes a crash when the output was cut short (for example `sobra | head`). What gets listed and stopped has not changed. If you parse the output, update your script.
 
 `sobra` lists dev processes that outlived whatever started them; `sobra stop` asks before stopping each tree. Windows, Linux and macOS. Only Claude Code has been tried with a real agent session. The Intel macOS build is compiled but not run by the tests. Binaries are not code-signed; check them against `SHA256SUMS`.

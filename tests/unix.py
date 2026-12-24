@@ -32,7 +32,7 @@ def sobra(*a, answer=""):
 def listed():
     r = sobra()
     assert r.returncode == 0, r.stderr
-    return {int(m[1]): m[2] for m in re.finditer(r"pid (\d+) .*?\(\d+ proc\)\s+(.+?)\s*$", r.stdout, re.M)}
+    return {int(m[1]): m[2] for m in re.finditer(r"^\s*(\d+)\s+\d+ MB\s+\d+[mhd]\s+(.+?)\s*$", r.stdout, re.M)}
 
 def check(name, ok, note=""):
     results.append(ok)

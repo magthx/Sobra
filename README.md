@@ -38,9 +38,10 @@ sobra --full                 show whole command lines, credentials redacted
 ```
 
 ```
-   125 MB    3h  pid 6036  cmd.exe (3 proc)  dev server
-           in  C:\\work\\shop
-           cmd cmd.exe vite.cmd
+    PID   MEMORY  AGE  WHAT
+   6036   125 MB   3h  dev server
+                      cmd.exe vite.cmd
+                      C:\work\shop
 ```
 
 Exit code: 0 on success, 1 if something could not be done, 2 for wrong arguments.

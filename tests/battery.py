@@ -65,7 +65,7 @@ def descendants(*roots):
 
 def sobra(*a):
     out = sp.run([SOBRA, *a], capture_output=True).stdout.decode("utf-8", "replace")
-    return out, {int(m[1]): m[2] for m in re.finditer(r"pid (\d+) .*?\(\d+ proc\)\s+(.+?)\s*$", out, re.M)}
+    return out, {int(m[1]): m[2] for m in re.finditer(r"^\s*(\d+)\s+\d+ MB\s+\d+[mhd]\s+(.+?)\s*$", out, re.M)}
 
 def agent(kind):
     """An 'agent' that starts an MCP server and is then force-closed. Returns the server PID."""
@@ -208,7 +208,7 @@ try:
     full, _ = sobra("--full")
     check("secretos", "--full sin escapes", "\x1b" not in full)
     for s, pid in sp_ids[:-1] + bare_ids:
-        m = re.search(rf"pid {pid} .*\n.*\n\s+cmd (.*)", full)
+        m = re.search(rf"(?m)^\s*{pid}\s+\d+ MB.*\n\s+(.*)", full)
         line = m[1].strip() if m else ""
         shown = line[line.find("mcp-server.js"):]
         if s in (["-p", "S3CRET"], ["S3CRET"]):

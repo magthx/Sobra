@@ -38,9 +38,10 @@ sobra --full                 muestra las líneas de comando completas, con las c
 ```
 
 ```
-   125 MB    3h  pid 6036  cmd.exe (3 proc)  dev server
-           in  C:\\work\\shop
-           cmd cmd.exe vite.cmd
+    PID   MEMORY  AGE  WHAT
+   6036   125 MB   3h  dev server
+                      cmd.exe vite.cmd
+                      C:\work\shop
 ```
 
 Código de salida: 0 si todo salió bien, 1 si algo no se pudo hacer, 2 si los argumentos son incorrectos.

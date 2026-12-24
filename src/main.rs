@@ -2,7 +2,7 @@
 //! only when asked.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::process::ExitCode;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
@@ -431,7 +431,6 @@ struct Leftover {
     /// The whole tree, root first.
     members: Vec<u32>,
     why: String,
-    name: String,
     cwd: Option<String>,
     args: Vec<String>,
     memory: u64,
@@ -527,7 +526,6 @@ fn scan() -> Result<(System, Vec<Leftover>), String> {
                 pid,
                 start: p.start,
                 why,
-                name: p.name.clone(),
                 cwd: procs[&pid].cwd().map(|c| c.to_string_lossy().into_owned()),
                 args: all[&shown].args.clone(),
                 memory: members.iter().map(|id| procs[id].memory()).sum(),
@@ -541,21 +539,72 @@ fn scan() -> Result<(System, Vec<Leftover>), String> {
     Ok((sys, found))
 }
 
-fn show(l: &Leftover, full: bool) {
-    println!(
-        "{:>6} MB  {:>4}  pid {}  {} ({} proc)  {}",
-        l.memory / 1_048_576,
-        age(l.age),
-        l.pid,
-        clean(&l.name),
-        l.members.len(),
-        l.why,
-    );
-    if let Some(cwd) = &l.cwd {
-        println!("           in  {}", clean(cwd));
+/// println! panics when the pipe is closed early (`| head`); just stop instead.
+macro_rules! out {
+    ($($t:tt)*) => {
+        if writeln!(std::io::stdout(), $($t)*).is_err() {
+            std::process::exit(0);
+        }
+    };
+}
+
+const BOLD: &str = "1";
+const DIM: &str = "90";
+const CYAN: &str = "36";
+const GREEN: &str = "32";
+const RED: &str = "31";
+/// Width of the columns before the label, where the detail lines start.
+const INDENT: &str = "                      ";
+
+/// Color only on a terminal that understands it, and never with NO_COLOR.
+fn color() -> bool {
+    static COLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COLOR.get_or_init(|| std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() && ansi())
+}
+
+/// The classic Windows console needs ANSI sequences switched on.
+#[cfg(windows)]
+fn ansi() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(handle: u32) -> *mut c_void;
+        fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
     }
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const VIRTUAL_TERMINAL: u32 = 0x0004;
+    // SAFETY: plain Win32 calls on our own stdout handle, with a valid pointer for the mode.
+    unsafe {
+        let console = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        GetConsoleMode(console, &mut mode) != 0 && SetConsoleMode(console, mode | VIRTUAL_TERMINAL) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn ansi() -> bool {
+    true
+}
+
+fn paint(style: &str, text: &str) -> String {
+    if color() { format!("\x1b[{style}m{text}\x1b[0m") } else { text.to_string() }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    let ending = if n == 1 { "" } else if word.ends_with('s') { "es" } else { "s" };
+    format!("{n} {word}{ending}")
+}
+
+/// One leftover: its numbers and what it is, then the command and the folder underneath.
+fn show(l: &Leftover, full: bool) {
+    let memory = format!("{} MB", l.memory / 1_048_576);
+    out!("{}  {memory:>7}  {:>3}  {}", paint(BOLD, &format!("{:>7}", l.pid)), age(l.age), paint(CYAN, &l.why));
     let cmd = if full { redact_args(&l.args) } else { summary(&l.args) };
-    println!("           cmd {}", clean(&cmd).chars().take(140).collect::<String>());
+    out!("{INDENT}{}", clean(&cmd).chars().take(140).collect::<String>());
+    if let Some(cwd) = &l.cwd {
+        out!("{INDENT}{}", paint(DIM, &clean(cwd)));
+    }
 }
 
 fn confirmed(question: &str) -> bool {
@@ -629,41 +678,50 @@ fn run(cli: &Cli) -> Result<bool, String> {
         found.iter().filter(|l| cli.pids.is_empty() || cli.pids.contains(&l.pid)).collect();
     if selected.is_empty() {
         if cli.pids.is_empty() {
-            println!("No leftovers found.");
+            out!("No leftovers found.");
         }
         return Ok(ok);
     }
+    let total: u64 = selected.iter().map(|l| l.memory).sum();
+    let headline = format!("{} using {} MB", plural(selected.len(), "leftover"), total / 1_048_576);
+    out!("{}\n", paint(BOLD, &headline));
+    out!("{}", paint(DIM, "    PID   MEMORY  AGE  WHAT"));
+    let mut stopped = 0;
     for l in &selected {
         show(l, cli.full);
         if !cli.stop {
+            if !std::ptr::eq(*l, *selected.last().unwrap_or(l)) {
+                out!("");
+            }
             continue;
         }
         if l.hosts_sobra {
-            println!("           skipped: sobra is running inside this process tree");
+            out!("{INDENT}skipped: sobra is running inside this process tree");
             ok &= !cli.pids.contains(&l.pid);
-        } else if cli.yes || confirmed(&format!("Stop these {} processes?", l.members.len())) {
+        } else if cli.yes || confirmed(&format!("{INDENT}Stop it ({})?", plural(l.members.len(), "process"))) {
             match stop(l) {
-                Ok(0) => println!("           stopped"),
+                Ok(0) => {
+                    stopped += 1;
+                    out!("{INDENT}{}", paint(GREEN, "stopped"));
+                }
                 Ok(alive) => {
-                    println!("           {alive} processes are still running");
+                    out!("{INDENT}{}", paint(RED, &format!("still running: {}", plural(alive, "process"))));
                     ok = false;
                 }
                 Err(e) => {
-                    println!("           {e}");
+                    out!("{INDENT}{}", paint(RED, &e));
                     ok = false;
                 }
             }
         } else {
-            println!("           kept");
+            out!("{INDENT}kept");
         }
+        out!("");
     }
-    if !cli.stop {
-        let total: u64 = selected.iter().map(|l| l.memory).sum();
-        println!("\n{} leftovers, {} MB. Nothing was closed.", selected.len(), total / 1_048_576);
-        println!("Run `sobra stop` to review them one by one.");
-    }
-    if !cli.full {
-        println!("Arguments are hidden; use --full to see them.");
+    if cli.stop {
+        out!("Stopped {stopped} of {}.", selected.len());
+    } else {
+        out!("\nNothing was closed. To stop them: sobra stop");
     }
     Ok(ok)
 }
@@ -671,11 +729,11 @@ fn run(cli: &Cli) -> Result<bool, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        print!("{HELP}");
+        let _ = write!(std::io::stdout(), "{HELP}");
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
-        println!("sobra {}", env!("CARGO_PKG_VERSION"));
+        out!("sobra {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     let cli = match parse(&args) {

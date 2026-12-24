@@ -38,9 +38,10 @@ sobra --full                 显示完整命令行，凭据会被隐藏
 ```
 
 ```
-   125 MB    3h  pid 6036  cmd.exe (3 proc)  dev server
-           in  C:\\work\\shop
-           cmd cmd.exe vite.cmd
+    PID   MEMORY  AGE  WHAT
+   6036   125 MB   3h  dev server
+                      cmd.exe vite.cmd
+                      C:\work\shop
 ```
 
 退出码：0 表示成功，1 表示某项操作无法完成，2 表示参数错误。
