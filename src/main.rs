@@ -1,6 +1,9 @@
-//! sobra: lists dev processes left behind by a parent that no longer exists. Never kills anything.
+//! sobra: finds dev processes left behind by a parent that no longer exists, and stops them
+//! only when asked.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::process::ExitCode;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 /// Runtimes and tools that agents tend to launch.
@@ -80,11 +83,12 @@ fn rank(name: &str, cmd: &str) -> Option<usize> {
     MARKERS.iter().position(|(m, _)| has_word(&cmd, m))
 }
 
-/// Label for a whole process tree, and the process that earned it.
+/// Label for a whole process tree, and the process that earned it. Among equals, one whose
+/// script or module can be shown wins over a bare shell.
 /// Independent of the order the processes come in.
 fn why<'a>(tree: impl Iterator<Item = &'a Info>) -> Option<(&'static str, &'a Info)> {
     tree.filter_map(|p| Some((rank(&p.name, &p.cmd)?, p)))
-        .min_by_key(|&(i, p)| (i, &p.cmd))
+        .min_by_key(|&(i, p)| (i, !summary(&p.args).contains(' '), &p.cmd))
         .map(|(i, p)| (MARKERS[i].1, p))
 }
 
@@ -261,9 +265,78 @@ fn age(secs: u64) -> String {
     }
 }
 
-fn main() {
-    let full = std::env::args().any(|a| a == "--full");
-    let mut sys = System::new().expect("sysinfo");
+const HELP: &str = "sobra: find dev processes left behind by a parent that no longer exists
+
+USAGE:
+    sobra [--full]                  list leftovers; closes nothing
+    sobra stop [--full]             review leftovers and confirm each one
+    sobra stop <PID>... [--yes]     stop only these leftovers
+
+OPTIONS:
+    --full       show whole command lines, with credentials redacted
+    --yes        do not ask; needs explicit PIDs
+    -h, --help
+    -V, --version
+";
+
+#[derive(Debug, Default, PartialEq)]
+struct Cli {
+    stop: bool,
+    pids: Vec<u32>,
+    full: bool,
+    yes: bool,
+}
+
+/// Strict on purpose: a typo must never turn into a different action.
+fn parse(args: &[String]) -> Result<Cli, String> {
+    let mut cli = Cli::default();
+    for (i, arg) in args.iter().enumerate() {
+        match arg.as_str() {
+            "stop" if i == 0 => cli.stop = true,
+            "--full" => cli.full = true,
+            "--yes" => cli.yes = true,
+            other => match other.parse() {
+                Ok(pid) if cli.stop => cli.pids.push(pid),
+                _ => return Err(format!("unknown argument: {}", clean(other))),
+            },
+        }
+    }
+    if cli.yes && cli.pids.is_empty() {
+        return Err("--yes needs explicit PIDs: sobra stop <PID>... --yes".into());
+    }
+    Ok(cli)
+}
+
+struct Leftover {
+    pid: u32,
+    start: u64,
+    /// The whole tree, root first.
+    members: Vec<u32>,
+    why: &'static str,
+    name: String,
+    cwd: Option<String>,
+    args: Vec<String>,
+    memory: u64,
+    age: u64,
+    /// sobra itself runs inside this tree.
+    hosts_sobra: bool,
+}
+
+/// The process and every parent above it.
+fn ancestors(pid: u32, all: &HashMap<u32, Info>) -> HashSet<u32> {
+    let mut seen = HashSet::new();
+    let mut next = Some(pid);
+    while let Some(pid) = next {
+        if !seen.insert(pid) {
+            break;
+        }
+        next = all.get(&pid).and_then(|p| p.parent);
+    }
+    seen
+}
+
+fn scan() -> Result<(System, Vec<Leftover>), String> {
+    let mut sys = System::new().map_err(|e| format!("cannot read processes: {e:?}"))?;
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -282,8 +355,7 @@ fn main() {
         .collect();
     // Without our own user there is nothing safe to compare against.
     let Some(me) = procs.get(&std::process::id()).and_then(|p| p.user_id()) else {
-        eprintln!("sobra: cannot determine the current user; nothing listed.");
-        std::process::exit(1);
+        return Err("cannot determine the current user".into());
     };
 
     let all: HashMap<u32, Info> = procs
@@ -311,42 +383,170 @@ fn main() {
         }
     }
 
-    let mut found: Vec<(u64, u32, usize, &str, u32)> = all
+    let ours = ancestors(std::process::id(), &all);
+    let mut found: Vec<Leftover> = all
         .iter()
         .filter(|(pid, p)| procs[pid].user_id() == Some(me) && is_orphan(p, &all))
-        .filter_map(|(&pid, _)| {
+        .filter_map(|(&pid, p)| {
             // The leftover is often a shell wrapper, so look for the marker anywhere in its tree.
             let t = tree(pid, &children);
             let (why, matched) = why(t.iter().map(|id| &all[id]))?;
             let shown = *t.iter().filter(|id| all[id].cmd == matched.cmd).min()?;
-            let mem = t.iter().map(|id| procs[id].memory()).sum();
-            Some((mem, pid, t.len(), why, shown))
+            let mut members: Vec<u32> = t.into_iter().collect();
+            members.sort_unstable_by_key(|&id| (id != pid, id));
+            Some(Leftover {
+                pid,
+                start: p.start,
+                why,
+                name: p.name.clone(),
+                cwd: procs[&pid].cwd().map(|c| c.to_string_lossy().into_owned()),
+                args: all[&shown].args.clone(),
+                memory: members.iter().map(|id| procs[id].memory()).sum(),
+                age: procs[&pid].run_time(),
+                hosts_sobra: members.iter().any(|id| ours.contains(id)),
+                members,
+            })
         })
         .collect();
-    found.sort_unstable_by(|a, b| b.cmp(a));
+    found.sort_unstable_by_key(|l| std::cmp::Reverse((l.memory, l.pid)));
+    Ok((sys, found))
+}
 
-    if found.is_empty() {
-        println!("No leftovers found.");
-        return;
+fn show(l: &Leftover, full: bool) {
+    println!(
+        "{:>6} MB  {:>4}  pid {}  {} ({} proc)  {}",
+        l.memory / 1_048_576,
+        age(l.age),
+        l.pid,
+        clean(&l.name),
+        l.members.len(),
+        l.why,
+    );
+    if let Some(cwd) = &l.cwd {
+        println!("           in  {}", clean(cwd));
     }
-    for &(mem, pid, count, why, shown) in &found {
-        let p = procs[&pid];
-        println!(
-            "{:>6} MB  {:>4}  pid {pid}  {} ({count} proc)  {why}",
-            mem / 1_048_576,
-            age(p.run_time()),
-            clean(&all[&pid].name),
-        );
-        if let Some(cwd) = p.cwd() {
-            println!("           in  {}", clean(&cwd.to_string_lossy()));
+    let cmd = if full { redact_args(&l.args) } else { summary(&l.args) };
+    println!("           cmd {}", clean(&cmd).chars().take(140).collect::<String>());
+}
+
+fn confirmed(question: &str) -> bool {
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    // End of input or a read error counts as no.
+    std::io::stdin().read_line(&mut answer).is_ok()
+        && matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Stops one leftover after checking it again. Returns how many processes are still running.
+fn stop(target: &Leftover) -> Result<usize, String> {
+    // The user may have taken a while to answer: never act on the old list.
+    let (sys, found) = scan()?;
+    let now = found
+        .iter()
+        .find(|l| l.pid == target.pid && l.start == target.start && !l.hosts_sobra)
+        .ok_or("it changed since it was listed; left alone")?;
+    let members: Vec<(Pid, u64)> = now
+        .members
+        .iter()
+        .filter_map(|&id| sys.process(Pid::from_u32(id)).map(|p| (p.pid(), p.start_time())))
+        .collect();
+    // Root first, so it cannot start replacements.
+    // ponytail: forced stop; a graceful shutdown needs per-platform signalling.
+    for (pid, _) in &members {
+        if let Some(p) = sys.process(*pid) {
+            p.kill();
         }
-        let cmd = if full { redact_args(&all[&shown].args) } else { summary(&all[&shown].args) };
-        println!("           cmd {}", clean(&cmd).chars().take(140).collect::<String>());
     }
-    let total: u64 = found.iter().map(|f| f.0).sum();
-    println!("\n{} leftovers, {} MB. Nothing was closed.", found.len(), total / 1_048_576);
-    if !full {
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let mut after = System::new().map_err(|e| format!("cannot read processes: {e:?}"))?;
+    after.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    Ok(members
+        .iter()
+        .filter(|(pid, start)| after.process(*pid).is_some_and(|p| p.start_time() == *start))
+        .count())
+}
+
+fn run(cli: &Cli) -> Result<bool, String> {
+    // ponytail: on Unix, services handed to systemd look orphaned; do not stop until tested there.
+    if cli.stop && !cfg!(windows) {
+        return Err("stop is only supported on Windows for now".into());
+    }
+    let (_, found) = scan()?;
+    let mut ok = true;
+    for pid in &cli.pids {
+        if !found.iter().any(|l| l.pid == *pid) {
+            eprintln!("sobra: pid {pid} is not a leftover; left alone");
+            ok = false;
+        }
+    }
+    let selected: Vec<&Leftover> =
+        found.iter().filter(|l| cli.pids.is_empty() || cli.pids.contains(&l.pid)).collect();
+    if selected.is_empty() {
+        if cli.pids.is_empty() {
+            println!("No leftovers found.");
+        }
+        return Ok(ok);
+    }
+    for l in &selected {
+        show(l, cli.full);
+        if !cli.stop {
+            continue;
+        }
+        if l.hosts_sobra {
+            println!("           skipped: sobra is running inside this process tree");
+            ok &= !cli.pids.contains(&l.pid);
+        } else if cli.yes || confirmed(&format!("Stop these {} processes?", l.members.len())) {
+            match stop(l) {
+                Ok(0) => println!("           stopped"),
+                Ok(alive) => {
+                    println!("           {alive} processes are still running");
+                    ok = false;
+                }
+                Err(e) => {
+                    println!("           {e}");
+                    ok = false;
+                }
+            }
+        } else {
+            println!("           kept");
+        }
+    }
+    if !cli.stop {
+        let total: u64 = selected.iter().map(|l| l.memory).sum();
+        println!("\n{} leftovers, {} MB. Nothing was closed.", selected.len(), total / 1_048_576);
+        println!("Run `sobra stop` to review them one by one.");
+    }
+    if !cli.full {
         println!("Arguments are hidden; use --full to see them.");
+    }
+    Ok(ok)
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        print!("{HELP}");
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("sobra {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let cli = match parse(&args) {
+        Ok(cli) => cli,
+        Err(e) => {
+            eprintln!("sobra: {e}\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
+    match run(&cli) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("sobra: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -461,6 +661,31 @@ mod tests {
         assert_eq!(args(&["t", "--password", "two words"]), "t --password ***");
         assert_eq!(args(&["t", "--password=two words"]), "t --password=***");
         assert_eq!(args(&["t", "--no-auth", "--port", "1"]), "t --no-auth --port 1");
+    }
+
+    #[test]
+    fn parses_strictly() {
+        let cli = |a: &[&str]| parse(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(cli(&[]), Ok(Cli::default()));
+        assert_eq!(cli(&["stop", "12", "--yes"]).map(|c| (c.stop, c.pids, c.yes)), Ok((true, vec![12], true)));
+        for bad in [&["--yes"][..], &["stop", "--yes"], &["12"], &["--full", "stop"], &["stpo"], &["stop", "-1"]] {
+            assert!(cli(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ancestors_reach_the_root_and_survive_cycles() {
+        let all = HashMap::from([(1, info(Some(3), 0)), (2, info(Some(1), 0)), (3, info(Some(2), 0))]);
+        assert_eq!(ancestors(3, &all), HashSet::from([1, 2, 3]));
+    }
+
+    #[test]
+    fn shows_the_server_rather_than_the_shell_around_it() {
+        let mut shell = proc("bash", "bash -c 'python -m http.server'");
+        shell.args = vec!["bash".into(), "-c".into(), "python -m http.server".into()];
+        let server = proc("python", "python -m http.server");
+        let tree = [shell, server];
+        assert_eq!(why(tree.iter()).map(|w| w.1.name.as_str()), Some("python"));
     }
 
     #[test]

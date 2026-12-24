@@ -2,7 +2,7 @@
 
 Exit code 1 if anything fails. "LIM" rows are documented limits and do not fail the run.
 """
-import json, os, re, shutil, subprocess as sp, sys, tempfile, time
+import ctypes, json, os, re, shutil, subprocess as sp, sys, tempfile, time
 
 if os.name != "nt":
     sys.exit("battery.py: Windows only")
@@ -24,7 +24,13 @@ for f in ["mcp-server.js", "vite.js", "vitest.js", "invite.js", "build.js", "mcp
     open(os.path.join(H, f), "w").write("setTimeout(()=>{},120000)\n")
 open(os.path.join(H, "mcp_server.py"), "w").write("import time; time.sleep(120)\n")
 
-started = []
+started, handles = [], []
+
+def track(pid):
+    """Remember a process to clean up. The open handle stops Windows from reusing its PID,
+    so cleanup can never hit a program that is not ours."""
+    handles.append(ctypes.windll.kernel32.OpenProcess(0x1000, False, pid))
+    started.append(pid)
 
 def orphan(cmd):
     """Start cmd from a parent that exits at once; return its PID."""
@@ -32,11 +38,26 @@ def orphan(cmd):
             "print(s.Popen(json.loads(sys.argv[1]),stdin=s.DEVNULL,stdout=s.DEVNULL,stderr=s.DEVNULL,"
             f"creationflags={NOWIN},cwd=sys.argv[2]).pid)")
     pid = int(sp.check_output([PY, "-I", "-c", code, json.dumps(cmd), H]))
-    started.append(pid)
+    track(pid)
     return pid
 
 def alive(pid):
     return str(pid) in sp.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, errors="ignore").stdout.split()
+
+def descendants(*roots):
+    """The roots still running and everything under them. A "child" older than its parent only shares a reused PID."""
+    rows = sp.check_output(["powershell", "-NoProfile", "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object "
+        "{ \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.Ticks)\" }"], text=True)
+    procs = [tuple(map(int, f)) for f in (row.split() for row in rows.split("\n")) if len(f) == 3]
+    born = {pid: t for pid, _, t in procs}
+    found = [r for r in roots if r in born]
+    seen = set(found)
+    for parent in found:
+        new = [pid for pid, ppid, t in procs if ppid == parent and t >= born[parent] and pid not in seen]
+        seen.update(new)
+        found += new
+    return found
 
 def sobra(*a):
     out = sp.run([SOBRA, *a], capture_output=True).stdout.decode("utf-8", "replace")
@@ -58,7 +79,7 @@ def agent(kind):
     for _ in range(100):
         if os.path.exists(pidfile) and open(pidfile).read(): break
         time.sleep(0.1)
-    child = int(open(pidfile).read()); started.append(child)
+    child = int(open(pidfile).read()); track(child)
     time.sleep(1)
     a.kill(); a.wait()
     return child
@@ -89,7 +110,7 @@ try:
         expect.append(("Edge headless", [EDGE, "--headless=new", "--remote-debugging-port=0",
                        f"--user-data-dir={os.path.join(H, 'edge')}", "about:blank"], "headless browser"))
     pids = [(n, orphan(c), e) for n, c, e in expect]
-    live = sp.Popen([NODE, "mcp-server.js"], creationflags=NOWIN, **quiet); started.append(live.pid)
+    live = sp.Popen([NODE, "mcp-server.js"], creationflags=NOWIN, **quiet); track(live.pid)
     agents = {k: agent(k) for k in ["py", "node-detached", "node-attached"]}
     false_positive = orphan([NODE, "build.js", "--mode", "vite"])
     crowd = [orphan([NODE, "mcp-server.js"]) for _ in range(25)]
@@ -104,6 +125,40 @@ try:
     check("carga", "25 huerfanos a la vez", all(found.get(p) == "MCP server" for p in crowd),
           f"{sum(p in found for p in crowd)}/25")
     limit("node build.js --mode vite sale como dev server", false_positive in found)
+
+    # Stopping. Always with explicit PIDs, so the battery never touches anything it did not start.
+    def stop(*a, answer=""):
+        return sp.run([SOBRA, "stop", *a], input=answer, capture_output=True, text=True, errors="replace")
+
+    keep = orphan([NODE, "mcp-server.js"])
+    tree = orphan([cmdc, "/c", cmdc, "/c", NODE, "mcp.js"])
+    time.sleep(2)
+    for label, args, answer, code in [
+        ("respuesta 'n'", [str(keep)], "n\n", 0),
+        ("sin entrada", [str(keep)], "", 0),
+        ("Enter vacio", [str(keep)], "\n", 0),
+        ("--yes sin PID", ["--yes"], "", 2),
+        ("argumento mal escrito", [str(keep), "--yse"], "", 2),
+    ]:
+        r = stop(*args, answer=answer)
+        check("no detiene", label, alive(keep) and r.returncode == code, f"codigo {r.returncode}")
+    r = stop(str(live.pid), "--yes")
+    check("no detiene", "PID con padre vivo", alive(live.pid) and r.returncode == 1, f"codigo {r.returncode}")
+    r = stop(str(keep), answer="y\n")
+    check("detiene", "respuesta 'y'", not alive(keep) and r.returncode == 0, f"codigo {r.returncode}")
+    members = descendants(tree)
+    r = stop(str(tree), "--yes")
+    check("detiene", "arbol cmd > cmd > node", r.returncode == 0 and len(members) >= 3
+          and not any(alive(p) for p in members), f"{len(members)} procesos")
+
+    # sobra must refuse to stop the tree it is running in.
+    report = os.path.join(H, "self.txt")
+    host = orphan([PY, "-c", "import os,subprocess as s,time;time.sleep(1);"
+        f"r=s.run([{SOBRA!r},'stop',str(os.getppid() if os.environ.get('X') else os.getpid()),'--yes'],capture_output=True,text=True);"
+        f"open({report!r},'w').write(r.stdout);time.sleep(60)", "mcp"])
+    time.sleep(5)
+    text = open(report).read() if os.path.exists(report) else ""
+    check("no detiene", "el arbol donde corre sobra", alive(host) and "skipped" in text)
 
     runs = [sobra()[1] for _ in range(10)]
     check("robustez", "10 ejecuciones iguales", all(r == runs[0] for r in runs))
@@ -132,15 +187,17 @@ try:
         else:
             check("--full", " ".join(s), bool(line) and "S3CRET" not in line, shown)
 finally:
-    for p in started:
-        if alive(p): sp.run(["taskkill", "/PID", str(p), "/T", "/F"], capture_output=True)
+    # No /T: walk the tree ourselves so a reused PID cannot drag in someone else's process.
+    for p in descendants(*started):
+        sp.run(["taskkill", "/PID", str(p), "/F"], capture_output=True)
 
     time.sleep(1)
     shutil.rmtree(H, ignore_errors=True)
 
 for status, group, name, note in results:
     print(f"{status} | {group:14} | {name} | {note}")
+time.sleep(2)
 left = [p for p in started if alive(p)]
 failed = sum(r[0] == "MAL" for r in results)
-print(f"{len(results)} comprobaciones, {failed} fallos, procesos sin cerrar: {len(left)}")
+print(f"{len(results)} comprobaciones, {failed} fallos, procesos sin cerrar: {len(left)} {left or ''}")
 sys.exit(1 if failed or left else 0)

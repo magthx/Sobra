@@ -1,7 +1,9 @@
 [package]
 name = "sobra"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Find and stop dev processes left behind by agents and tools"
+repository = "https://github.com/magthx/Sobra"
 
 [dependencies]
 sysinfo = "0.40.5"
