@@ -1,5 +1,7 @@
 # sobra
 
+English | [Español](README.es.md) | [简体中文](README.zh-CN.md)
+
 [![ci](https://github.com/magthx/Sobra/actions/workflows/ci.yml/badge.svg)](https://github.com/magthx/Sobra/actions/workflows/ci.yml) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Finds the dev processes that outlived whatever started them (MCP servers, dev servers, headless browsers, agent shells) and stops the ones you choose. Works on Windows, Linux and macOS.
