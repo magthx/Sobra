@@ -80,8 +80,11 @@ def agent(kind):
                 f"require('fs').writeFileSync({json.dumps(pidfile)},String(p.pid));setTimeout(()=>{{}},120000)")
         cmd = [NODE, "-e", code]
     a = sp.Popen(cmd, creationflags=NOWIN, **quiet)
-    for _ in range(100):
-        if os.path.exists(pidfile) and open(pidfile).read(): break
+    deadline = time.time() + 60  # CI runners can be slow to start a runtime.
+    while not (os.path.exists(pidfile) and open(pidfile).read()):
+        if a.poll() is not None or time.time() > deadline:
+            a.kill()
+            sys.exit(f"battery.py: the simulated '{kind}' agent never started its server (exit code {a.poll()})")
         time.sleep(0.1)
     child = int(open(pidfile).read()); track(child)
     time.sleep(1)
