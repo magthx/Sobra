@@ -4,12 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::ExitCode;
-use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
 /// Runtimes and tools that agents tend to launch.
 const DEV_NAMES: &[&str] = &[
     "node", "bun", "deno", "uv", "uvx", "npm", "npx", "pnpm",
-    "esbuild", "bash", "sh", "zsh", "pwsh", "powershell", "cmd",
+    "esbuild", "bash", "sh", "dash", "zsh", "pwsh", "powershell", "cmd",
     "chrome-headless-shell", "headless_shell",
 ];
 
@@ -30,7 +30,38 @@ const MARKERS: &[(&str, &str)] = &[
     (".claude", "Claude Code"),
     ("claude-code", "Claude Code"),
     (".codex", "Codex"),
+    ("@openai/codex", "Codex"),
+    (".gemini", "Gemini CLI"),
+    ("gemini-cli", "Gemini CLI"),
+    (".cursor", "Cursor"),
+    ("cursor-agent", "Cursor"),
+    (".copilot", "Copilot CLI"),
+    ("@github/copilot", "Copilot CLI"),
+    ("opencode", "OpenCode"),
+    ("aider", "Aider"),
+    (".codeium", "Windsurf"),
 ];
+
+/// Variables an agent sets on what it launches. They are inherited, so they still name the
+/// agent after it is gone, whatever the command line says. Only the names are read.
+const AGENT_ENV: &[(&str, &str)] = &[
+    ("CLAUDECODE", "Claude Code"),
+    ("CODEX_THREAD_ID", "Codex"),
+    ("CODEX_SANDBOX", "Codex"),
+    ("GEMINI_CLI", "Gemini CLI"),
+    ("CURSOR_AGENT", "Cursor"),
+    ("OPENCODE", "OpenCode"),
+    ("COPILOT_CLI", "Copilot CLI"),
+];
+
+fn agent_of<'a>(env: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    env.filter_map(|var| {
+        let (name, _) = var.split_once('=')?;
+        AGENT_ENV.iter().position(|(key, _)| *key == name)
+    })
+    .min()
+    .map(|i| AGENT_ENV[i].1)
+}
 
 struct Info {
     parent: Option<u32>,
@@ -38,6 +69,7 @@ struct Info {
     name: String,
     cmd: String,
     args: Vec<String>,
+    agent: Option<&'static str>,
 }
 
 /// Creation time in 100 ns units. Whole seconds are too coarse: a PID reused within the same
@@ -86,6 +118,31 @@ fn is_orphan(p: &Info, all: &HashMap<u32, Info>) -> bool {
     }
 }
 
+/// Linux: systemd tells a service's main process its own PID.
+fn is_systemd_service<'a>(pid: u32, mut env: impl Iterator<Item = &'a str>) -> bool {
+    env.any(|v| v.strip_prefix("SYSTEMD_EXEC_PID=").is_some_and(|v| v == pid.to_string()))
+}
+
+/// macOS: PIDs that launchd runs as jobs. `launchctl list` prints "PID Status Label".
+fn job_pids(launchctl_list: &str) -> HashSet<u32> {
+    launchctl_list
+        .lines()
+        .filter(|l| !l.contains("application."))
+        .filter_map(|l| l.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+fn launchd_jobs() -> Result<HashSet<u32>, String> {
+    if !cfg!(target_os = "macos") {
+        return Ok(HashSet::new());
+    }
+    // Without the job list a service could be mistaken for a leftover, so fail instead.
+    match std::process::Command::new("/bin/launchctl").arg("list").output() {
+        Ok(out) if out.status.success() => Ok(job_pids(&String::from_utf8_lossy(&out.stdout))),
+        _ => Err("cannot read the launchd job list".into()),
+    }
+}
+
 /// True if `word` appears in `text` without a letter or digit glued to either side,
 /// so "vite" matches "bin/vite.js" but not "vitest" or "invite".
 fn has_word(text: &str, word: &str) -> bool {
@@ -103,10 +160,16 @@ fn is_dev(name: &str) -> bool {
         })
 }
 
+/// Executable name, lowercased and without ".exe".
+fn stem(name: &str) -> String {
+    let name = name.to_lowercase();
+    name.strip_suffix(".exe").map(str::to_string).unwrap_or(name)
+}
+
 /// Position in MARKERS of the best reason this process looks like a leftover.
 fn rank(name: &str, cmd: &str) -> Option<usize> {
-    let name = name.to_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    let name = stem(name);
+    let name = name.as_str();
     let cmd = cmd.to_lowercase().replace('\\', "/");
     // A headless browser is recognised by its flag, whatever the binary is called.
     let browser = ["chrome", "chromium", "msedge"].contains(&name) && has_word(&cmd, "--headless");
@@ -116,13 +179,29 @@ fn rank(name: &str, cmd: &str) -> Option<usize> {
     MARKERS.iter().position(|(m, _)| has_word(&cmd, m))
 }
 
-/// Label for a whole process tree, and the process that earned it. Among equals, one whose
-/// script or module can be shown wins over a bare shell.
+/// Label for a whole process tree, and the process that earned it. A tree qualifies through a
+/// command-line marker or because an agent launched one of its dev processes.
 /// Independent of the order the processes come in.
-fn why<'a>(tree: impl Iterator<Item = &'a Info>) -> Option<(&'static str, &'a Info)> {
-    tree.filter_map(|p| Some((rank(&p.name, &p.cmd)?, p)))
-        .min_by_key(|&(i, p)| (i, !summary(&p.args).contains(' '), &p.cmd))
-        .map(|(i, p)| (MARKERS[i].1, p))
+fn why<'a>(tree: impl Iterator<Item = &'a Info>) -> Option<(String, &'a Info)> {
+    let procs: Vec<&Info> = tree.collect();
+    // Among equals, one whose script or module can be shown wins over a bare shell.
+    let bare = |p: &Info| !summary(&p.args).contains(' ');
+    let marked = procs
+        .iter()
+        .filter_map(|&p| Some((rank(&p.name, &p.cmd)?, p)))
+        .min_by_key(|&(i, p)| (i, bare(p), &p.cmd));
+    let launched = procs
+        .iter()
+        .filter_map(|&p| Some((p.agent.filter(|_| is_dev(&stem(&p.name)))?, p)))
+        .min_by_key(|&(agent, p)| (bare(p), agent, &p.cmd));
+    match (marked, launched) {
+        (Some((i, p)), Some((agent, _))) if agent != MARKERS[i].1 => {
+            Some((format!("{} ({agent})", MARKERS[i].1), p))
+        }
+        (Some((i, p)), _) => Some((MARKERS[i].1.to_string(), p)),
+        (None, Some((agent, p))) => Some((agent.to_string(), p)),
+        (None, None) => None,
+    }
 }
 
 /// Program plus the script, package or module it runs. Every other argument is left out,
@@ -345,7 +424,7 @@ struct Leftover {
     start: u64,
     /// The whole tree, root first.
     members: Vec<u32>,
-    why: &'static str,
+    why: String,
     name: String,
     cwd: Option<String>,
     args: Vec<String>,
@@ -377,7 +456,9 @@ fn scan() -> Result<(System, Vec<Leftover>), String> {
             .with_memory()
             .with_user(UpdateKind::Always)
             .with_cmd(UpdateKind::Always)
-            .with_cwd(UpdateKind::Always),
+            .with_cwd(UpdateKind::Always)
+            .with_environ(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
     );
     // Linux also reports threads as processes; skip them or memory is counted many times.
     let procs: HashMap<u32, &Process> = sys
@@ -396,10 +477,13 @@ fn scan() -> Result<(System, Vec<Leftover>), String> {
         .map(|(&pid, p)| {
             let args: Vec<String> =
                 p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            // On Unix the reported name can be truncated or be a thread name, so prefer the file.
+            let file = p.exe().and_then(|e| e.file_name()).filter(|_| !cfg!(windows));
             let info = Info {
+                agent: agent_of(p.environ().iter().filter_map(|v| v.to_str())),
                 parent: p.parent().map(Pid::as_u32),
                 start: created(pid, p.start_time()),
-                name: p.name().to_string_lossy().into_owned(),
+                name: file.unwrap_or(p.name()).to_string_lossy().into_owned(),
                 cmd: args.join(" "),
                 args,
             };
@@ -416,10 +500,16 @@ fn scan() -> Result<(System, Vec<Leftover>), String> {
         }
     }
 
+    let jobs = launchd_jobs()?;
+    let service = |pid: u32| {
+        jobs.contains(&pid)
+            || (cfg!(target_os = "linux")
+                && is_systemd_service(pid, procs[&pid].environ().iter().filter_map(|v| v.to_str())))
+    };
     let ours = ancestors(std::process::id(), &all);
     let mut found: Vec<Leftover> = all
         .iter()
-        .filter(|(pid, p)| procs[pid].user_id() == Some(me) && is_orphan(p, &all))
+        .filter(|&(&pid, p)| procs[&pid].user_id() == Some(me) && is_orphan(p, &all) && !service(pid))
         .filter_map(|(&pid, p)| {
             // The leftover is often a shell wrapper, so look for the marker anywhere in its tree.
             let t = tree(pid, &children);
@@ -484,27 +574,43 @@ fn stop(target: &Leftover) -> Result<usize, String> {
         .iter()
         .filter_map(|&id| sys.process(Pid::from_u32(id)).map(|p| (p.pid(), p.start_time())))
         .collect();
-    // Root first, so it cannot start replacements.
-    // ponytail: forced stop; a graceful shutdown needs per-platform signalling.
+    let running = || -> Result<Vec<(Pid, u64)>, String> {
+        let mut now = System::new().map_err(|e| format!("cannot read processes: {e:?}"))?;
+        now.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        Ok(members
+            .iter()
+            .copied()
+            .filter(|(pid, start)| now.process(*pid).is_some_and(|p| p.start_time() == *start))
+            .collect())
+    };
+    // Root first, so it cannot start replacements. SIGTERM on Unix; Windows has no equivalent
+    // for console processes, so it is forced there.
     for (pid, _) in &members {
+        if let Some(p) = sys.process(*pid)
+            && p.kill_with(Signal::Term).is_none()
+        {
+            p.kill();
+        }
+    }
+    let mut alive = members.clone();
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        alive = running()?;
+        if alive.is_empty() {
+            return Ok(0);
+        }
+    }
+    // Whatever ignored the request is forced.
+    for (pid, _) in &alive {
         if let Some(p) = sys.process(*pid) {
             p.kill();
         }
     }
     std::thread::sleep(std::time::Duration::from_millis(500));
-    let mut after = System::new().map_err(|e| format!("cannot read processes: {e:?}"))?;
-    after.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    Ok(members
-        .iter()
-        .filter(|(pid, start)| after.process(*pid).is_some_and(|p| p.start_time() == *start))
-        .count())
+    Ok(running()?.len())
 }
 
 fn run(cli: &Cli) -> Result<bool, String> {
-    // ponytail: on Unix, services handed to systemd look orphaned; do not stop until tested there.
-    if cli.stop && !cfg!(windows) {
-        return Err("stop is only supported on Windows for now".into());
-    }
     let (_, found) = scan()?;
     let mut ok = true;
     for pid in &cli.pids {
@@ -601,17 +707,17 @@ mod tests {
 
     fn proc(name: &str, cmd: &str) -> Info {
         let args = cmd.split_whitespace().map(String::from).collect();
-        Info { parent: None, start: 0, name: name.into(), cmd: cmd.into(), args }
+        Info { parent: None, start: 0, name: name.into(), cmd: cmd.into(), args, agent: None }
     }
 
-    fn label(name: &str, cmd: &str) -> Option<&'static str> {
+    fn label(name: &str, cmd: &str) -> Option<String> {
         why(std::iter::once(&proc(name, cmd))).map(|w| w.0)
     }
 
     #[test]
     fn labels_only_dev_processes_with_a_marker() {
-        assert_eq!(label("node.exe", r"node C:\x\mcp-server.js"), Some("MCP server"));
-        assert_eq!(label("chrome.exe", "chrome --headless=new"), Some("headless browser"));
+        assert_eq!(label("node.exe", r"node C:\x\mcp-server.js"), Some("MCP server".into()));
+        assert_eq!(label("chrome.exe", "chrome --headless=new"), Some("headless browser".into()));
         assert_eq!(label("node.exe", "node build.js"), None);
         assert_eq!(label("explorer.exe", "explorer mcp"), None);
         assert_eq!(label("chrome.exe", "chrome https://vite.dev"), None);
@@ -619,9 +725,9 @@ mod tests {
 
     #[test]
     fn markers_match_whole_words_only() {
-        assert_eq!(label("node", "node node_modules/vite/bin/vite.js"), Some("dev server"));
-        assert_eq!(label("node", "npx chrome-devtools-mcp@latest"), Some("MCP server"));
-        assert_eq!(label("python", "python -m mcp_server_git"), Some("MCP server"));
+        assert_eq!(label("node", "node node_modules/vite/bin/vite.js"), Some("dev server".into()));
+        assert_eq!(label("node", "npx chrome-devtools-mcp@latest"), Some("MCP server".into()));
+        assert_eq!(label("python", "python -m mcp_server_git"), Some("MCP server".into()));
         assert_eq!(label("node", "node vitest run"), None);
         assert_eq!(label("node", "node invite.js"), None);
     }
@@ -629,8 +735,8 @@ mod tests {
     #[test]
     fn tree_label_does_not_depend_on_order() {
         let procs = [proc("node", "node vite"), proc("node", "node mcp.js")];
-        assert_eq!(why(procs.iter()).map(|w| w.0), Some("MCP server"));
-        assert_eq!(why(procs.iter().rev()).map(|w| w.0), Some("MCP server"));
+        assert_eq!(why(procs.iter()).map(|w| w.0), Some("MCP server".into()));
+        assert_eq!(why(procs.iter().rev()).map(|w| w.0), Some("MCP server".into()));
     }
 
     #[test]
@@ -683,7 +789,7 @@ mod tests {
     #[test]
     fn recognises_every_python_name() {
         for name in ["python.exe", "pythonw.exe", "python3", "python3.14", "python3.14t.exe"] {
-            assert_eq!(label(name, "x mcp"), Some("MCP server"), "{name}");
+            assert_eq!(label(name, "x mcp"), Some("MCP server".into()), "{name}");
         }
         assert_eq!(label("pythonic.exe", "x mcp"), None);
     }
@@ -730,6 +836,44 @@ mod tests {
         assert!(created(first.id(), 0) < created(second.id(), 0));
         first.wait().unwrap();
         second.wait().unwrap();
+    }
+
+    #[test]
+    fn names_the_agent_from_its_environment() {
+        let tagged = |name: &str, cmd: &str, var: &str| {
+            let info = Info { agent: agent_of([var].into_iter()), ..proc(name, cmd) };
+            why(std::iter::once(&info)).map(|w| w.0)
+        };
+        for (var, agent) in AGENT_ENV {
+            assert_eq!(tagged("node", "node s.js", &format!("{var}=1")), Some(agent.to_string()));
+        }
+        assert_eq!(tagged("node", "node vite", "CODEX_THREAD_ID=x"), Some("dev server (Codex)".into()));
+        assert_eq!(tagged("notepad.exe", "notepad", "CLAUDECODE=1"), None, "not a dev process");
+        assert_eq!(tagged("node", "node s.js", "PATH=/x/CLAUDECODE"), None);
+    }
+
+    #[test]
+    fn knows_the_other_agents_by_command_line() {
+        for (cmd, agent) in [
+            ("node /n/@openai/codex/bin/codex.js", "Codex"),
+            ("node /n/@google/gemini-cli/index.js", "Gemini CLI"),
+            ("node /home/u/.cursor/x.js", "Cursor"),
+            ("node /n/@github/copilot/index.js", "Copilot CLI"),
+            ("node /home/u/.config/opencode/x.js", "OpenCode"),
+            ("python -m aider", "Aider"),
+            ("node /home/u/.codeium/x.js", "Windsurf"),
+        ] {
+            let name = cmd.split(' ').next().unwrap();
+            assert_eq!(label(name, cmd), Some(agent.into()), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn system_services_are_recognised() {
+        assert!(is_systemd_service(7, ["SYSTEMD_EXEC_PID=7"].into_iter()));
+        assert!(!is_systemd_service(8, ["SYSTEMD_EXEC_PID=7"].into_iter()), "only inherited");
+        let list = "PID\tStatus\tLabel\n41\t0\tcom.x.server\n-\t0\tcom.x.idle\n42\t0\tapplication.com.x.Term\n";
+        assert_eq!(job_pids(list), HashSet::from([41]));
     }
 
     #[test]

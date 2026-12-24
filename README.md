@@ -1,6 +1,6 @@
 # sobra
 
-Finds the dev processes that outlived whatever started them (MCP servers, dev servers, headless browsers, agent shells) and stops the ones you choose.
+Finds the dev processes that outlived whatever started them (MCP servers, dev servers, headless browsers, agent shells) and stops the ones you choose. Works on Windows, Linux and macOS.
 
 ## Install
 
@@ -28,6 +28,25 @@ sobra --full                 show whole command lines, credentials redacted
 
 Exit code: 0 on success, 1 if something could not be done, 2 for wrong arguments.
 
+## Agents
+
+A leftover is attributed to an agent in two ways: by an environment variable the agent sets on what it launches, and by names in the command line.
+
+| Agent | Variable | Command line |
+|---|---|---|
+| Claude Code | `CLAUDECODE` | `.claude`, `claude-code` |
+| Codex | `CODEX_THREAD_ID`, `CODEX_SANDBOX` | `.codex`, `@openai/codex` |
+| Gemini CLI | `GEMINI_CLI` | `.gemini`, `gemini-cli` |
+| Cursor | `CURSOR_AGENT` | `.cursor`, `cursor-agent` |
+| Copilot CLI | `COPILOT_CLI` | `.copilot`, `@github/copilot` |
+| OpenCode | `OPENCODE` | `opencode` |
+| Aider | | `aider` |
+| Windsurf | | `.codeium` |
+
+Only Claude Code has been tried with a real session. The other rows rest on each tool's documentation or community reports and on simulated processes; variable names can change between versions. Only the names of variables are read, never their values.
+
+Because these variables are inherited, anything you start from a shell an agent opened is attributed to that agent too.
+
 ## Safety
 
 - Listing never closes anything.
@@ -38,7 +57,9 @@ Exit code: 0 on success, 1 if something could not be done, 2 for wrong arguments
 - Only processes of your own user are considered. Administrator rights are not needed.
 - Arguments are hidden by default; control characters are removed from the output.
 
-**Stopping is forced** (`taskkill /F`): unsaved state in that process is lost.
+**On Windows stopping is forced** (`taskkill /F`): unsaved state is lost. On Linux and macOS processes get `SIGTERM` first and are forced only if they stay.
+
+System services (systemd, launchd) are not treated as leftovers.
 
 ## Limits
 
@@ -47,14 +68,19 @@ Exit code: 0 on success, 1 if something could not be done, 2 for wrong arguments
 - Matching is by name and command line, so expect some misses and false positives.
 - `--full` redaction is best-effort: `-p password` and bare secrets get through. Check the output before sharing it.
 - Tried with a force-closed Claude Code session on Windows: its stdio MCP server exited with it, while the background web server and the running shell command stayed behind and were found. Other agents have not been tried.
-- Tested on Windows only. `stop` is disabled on other systems.
+- Linux and macOS are covered by automated tests on GitHub's runners, not by daily use. A systemd older than 248 does not mark its services, so read before you confirm.
 
 ## Tests
 
 ```
 cargo test
 cargo build --release
-python tests/battery.py
+python tests/battery.py      # Windows
+python3 tests/unix.py        # Linux, macOS
 ```
 
-The battery starts real processes (orphans, force-closed agents, fake credentials), runs sobra against them and stops them. Windows only; needs Python and Node.
+Both start real processes, run sobra against them and stop them; they need Python and Node.
+
+## License
+
+MIT

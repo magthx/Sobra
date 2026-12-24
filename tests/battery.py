@@ -18,6 +18,10 @@ EDGE = next((p for v in ("ProgramFiles", "ProgramFiles(x86)") if os.environ.get(
 if not NODE or not os.path.exists(SOBRA):
     sys.exit("battery.py: needs node on PATH and a release build of sobra")
 NOWIN = sp.CREATE_NO_WINDOW
+AGENT_VARS = {"CLAUDECODE": "Claude Code", "CODEX_THREAD_ID": "Codex", "GEMINI_CLI": "Gemini CLI",
+              "CURSOR_AGENT": "Cursor", "OPENCODE": "OpenCode", "COPILOT_CLI": "Copilot CLI"}
+for var in [*AGENT_VARS, "CODEX_SANDBOX"]:
+    os.environ.pop(var, None)
 quiet = dict(stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL, cwd=H)
 
 for f in ["mcp-server.js", "vite.js", "vitest.js", "invite.js", "build.js", "mcp.js"]:
@@ -112,6 +116,11 @@ try:
     pids = [(n, orphan(c), e) for n, c, e in expect]
     live = sp.Popen([NODE, "mcp-server.js"], creationflags=NOWIN, **quiet); track(live.pid)
     agents = {k: agent(k) for k in ["py", "node-detached", "node-attached"]}
+    tagged = []
+    for var, name in AGENT_VARS.items():
+        os.environ[var] = "1"
+        tagged.append((name, orphan([NODE, "build.js"])))
+        del os.environ[var]
     false_positive = orphan([NODE, "build.js", "--mode", "vite"])
     crowd = [orphan([NODE, "mcp-server.js"]) for _ in range(25)]
     time.sleep(3)
@@ -122,6 +131,8 @@ try:
     for k, pid in agents.items():
         a = alive(pid)
         check("agente cerrado", k, (pid in found) == a, f"servidor vivo={a}, listado={pid in found}")
+    for name, pid in tagged:
+        check("por entorno", f"proceso lanzado por {name}", found.get(pid) == name, f"obtuvo {found.get(pid)}")
     missing = [p for p in crowd if found.get(p) != "MCP server"]
     detail = ""
     if missing:  # Say why: who holds the missing child's parent PID now?
