@@ -3,6 +3,9 @@ name = "sobra"
 version = "0.2.0"
 edition = "2024"
 license = "MIT"
+readme = "README.md"
+keywords = ["process", "cleanup", "mcp", "agents", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 description = "Find and stop dev processes left behind by agents and tools"
 repository = "https://github.com/magthx/Sobra"
 

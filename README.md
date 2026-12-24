@@ -1,5 +1,7 @@
 # sobra
 
+[![ci](https://github.com/magthx/Sobra/actions/workflows/ci.yml/badge.svg)](https://github.com/magthx/Sobra/actions/workflows/ci.yml) [![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Finds the dev processes that outlived whatever started them (MCP servers, dev servers, headless browsers, agent shells) and stops the ones you choose. Works on Windows, Linux and macOS.
 
 ## Install
@@ -65,7 +67,7 @@ System services (systemd, launchd) are not treated as leftovers.
 
 - "Orphan" means the parent no longer exists. A server you detached on purpose also shows up, and so can a terminal whose launcher was closed or restarted. Read before you confirm.
 - Which agent session started a process cannot be recovered after the parent is gone.
-- Matching is by name and command line, so expect some misses and false positives.
+- Matching is by program name, command line and agent variables, so expect some misses and false positives.
 - `--full` redaction is best-effort: `-p password` and bare secrets get through. Check the output before sharing it.
 - Tried with a force-closed Claude Code session on Windows: its stdio MCP server exited with it, while the background web server and the running shell command stayed behind and were found. Other agents have not been tried.
 - Linux and macOS are covered by automated tests on GitHub's runners, not by daily use. A systemd older than 248 does not mark its services, so read before you confirm.
