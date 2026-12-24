@@ -40,6 +40,39 @@ struct Info {
     args: Vec<String>,
 }
 
+/// Creation time in 100 ns units. Whole seconds are too coarse: a PID reused within the same
+/// second would pass for the real parent, and `stop` could take a stranger down with a tree.
+#[cfg(windows)]
+fn created(pid: u32, secs: u64) -> u64 {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn GetProcessTimes(process: *mut c_void, created: *mut u64, exited: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // Seconds between 1601, where Windows counts from, and 1970.
+    let fallback = (secs + 11_644_473_600) * 10_000_000;
+    // SAFETY: the handle is checked before use and closed once; each out pointer is a valid
+    // u64, which has the size of a FILETIME and at least its alignment.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return fallback;
+        }
+        let [mut start, mut exit, mut kernel, mut user] = [0u64; 4];
+        let ok = GetProcessTimes(process, &mut start, &mut exit, &mut kernel, &mut user);
+        CloseHandle(process);
+        if ok == 0 { fallback } else { start }
+    }
+}
+
+#[cfg(not(windows))]
+fn created(_pid: u32, secs: u64) -> u64 {
+    secs
+}
+
 /// The parent is gone, or (Unix) the process was handed to init.
 /// A "parent" younger than its child is a reused PID, so the real parent is gone too.
 fn is_orphan(p: &Info, all: &HashMap<u32, Info>) -> bool {
@@ -365,7 +398,7 @@ fn scan() -> Result<(System, Vec<Leftover>), String> {
                 p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect();
             let info = Info {
                 parent: p.parent().map(Pid::as_u32),
-                start: p.start_time(),
+                start: created(pid, p.start_time()),
                 name: p.name().to_string_lossy().into_owned(),
                 cmd: args.join(" "),
                 args,
@@ -686,6 +719,17 @@ mod tests {
         let server = proc("python", "python -m http.server");
         let tree = [shell, server];
         assert_eq!(why(tree.iter()).map(|w| w.1.name.as_str()), Some("python"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creation_times_separate_processes_started_in_the_same_second() {
+        let spawn = || std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        // The handles held by `Child` keep both readable after they exit.
+        let (mut first, mut second) = (spawn(), spawn());
+        assert!(created(first.id(), 0) < created(second.id(), 0));
+        first.wait().unwrap();
+        second.wait().unwrap();
     }
 
     #[test]

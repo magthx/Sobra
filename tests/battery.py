@@ -122,8 +122,15 @@ try:
     for k, pid in agents.items():
         a = alive(pid)
         check("agente cerrado", k, (pid in found) == a, f"servidor vivo={a}, listado={pid in found}")
-    check("carga", "25 huerfanos a la vez", all(found.get(p) == "MCP server" for p in crowd),
-          f"{sum(p in found for p in crowd)}/25")
+    missing = [p for p in crowd if found.get(p) != "MCP server"]
+    detail = ""
+    if missing:  # Say why: who holds the missing child's parent PID now?
+        detail = sp.check_output(["powershell", "-NoProfile", "-Command",
+            f"$all = Get-CimInstance Win32_Process; foreach ($id in {','.join(map(str, missing))}) {{ "
+            "$c = $all | ? ProcessId -eq $id; $p = $all | ? ProcessId -eq $c.ParentProcessId; "
+            "\"child $id born $($c.CreationDate.Ticks) parent $($c.ParentProcessId) held by "
+            "$($p.Name) born $($p.CreationDate.Ticks)\" }"], text=True, errors="replace").strip()
+    check("carga", "25 huerfanos a la vez", not missing, f"{25 - len(missing)}/25 {detail}")
     limit("node build.js --mode vite sale como dev server", false_positive in found)
 
     # Stopping. Always with explicit PIDs, so the battery never touches anything it did not start.
