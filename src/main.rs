@@ -179,6 +179,12 @@ fn rank(name: &str, cmd: &str) -> Option<usize> {
     MARKERS.iter().position(|(m, _)| has_word(&cmd, m))
 }
 
+/// Only a dev process (or a headless browser) may head a leftover tree. Applications such as
+/// explorer.exe lose their parent by design, and their tree holds everything the user opened.
+fn can_head(p: &Info) -> bool {
+    is_dev(&stem(&p.name)) || rank(&p.name, &p.cmd).is_some()
+}
+
 /// Label for a whole process tree, and the process that earned it. A tree qualifies through a
 /// command-line marker or because an agent launched one of its dev processes.
 /// Independent of the order the processes come in.
@@ -509,7 +515,7 @@ fn scan() -> Result<(System, Vec<Leftover>), String> {
     let ours = ancestors(std::process::id(), &all);
     let mut found: Vec<Leftover> = all
         .iter()
-        .filter(|&(&pid, p)| procs[&pid].user_id() == Some(me) && is_orphan(p, &all) && !service(pid))
+        .filter(|&(&pid, p)| procs[&pid].user_id() == Some(me) && is_orphan(p, &all) && can_head(p) && !service(pid))
         .filter_map(|(&pid, p)| {
             // The leftover is often a shell wrapper, so look for the marker anywhere in its tree.
             let t = tree(pid, &children);
@@ -874,6 +880,16 @@ mod tests {
         assert!(!is_systemd_service(8, ["SYSTEMD_EXEC_PID=7"].into_iter()), "only inherited");
         let list = "PID\tStatus\tLabel\n41\t0\tcom.x.server\n-\t0\tcom.x.idle\n42\t0\tapplication.com.x.Term\n";
         assert_eq!(job_pids(list), HashSet::from([41]));
+    }
+
+    #[test]
+    fn applications_never_head_a_leftover_tree() {
+        for name in ["explorer.exe", "Code.exe", "WindowsTerminal.exe", "claude.exe"] {
+            assert!(!can_head(&proc(name, name)), "{name}");
+        }
+        assert!(!can_head(&proc("chrome.exe", "chrome")));
+        assert!(can_head(&proc("chrome.exe", "chrome --headless")));
+        assert!(can_head(&proc("bash.exe", "bash -c x")));
     }
 
     #[test]

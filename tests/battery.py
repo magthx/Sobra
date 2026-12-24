@@ -124,6 +124,12 @@ try:
         os.environ[var] = "1"
         tagged.append((name, orphan([NODE, "build.js"])))
         del os.environ[var]
+    app = os.path.join(H, "desktop-app.exe")
+    shutil.copy(NODE, app)
+    open(os.path.join(H, "app.js"), "w").write(
+        "require('child_process').spawn(process.argv[2],['mcp-server.js'],{stdio:'ignore',windowsHide:true});"
+        "setTimeout(()=>{},120000)\n")
+    desktop = orphan([app, "app.js", NODE])
     false_positive = orphan([NODE, "build.js", "--mode", "vite"])
     crowd = [orphan([NODE, "mcp-server.js"]) for _ in range(25)]
     time.sleep(3)
@@ -134,6 +140,8 @@ try:
     for k, pid in agents.items():
         a = alive(pid)
         check("agente cerrado", k, (pid in found) == a, f"servidor vivo={a}, listado={pid in found}")
+    check("no debe salir", "aplicacion huerfana con un MCP debajo", alive(desktop) and desktop not in found,
+          f"obtuvo {found.get(desktop)}")
     for name, pid in tagged:
         check("por entorno", f"proceso lanzado por {name}", found.get(pid) == name, f"obtuvo {found.get(pid)}")
     missing = [p for p in crowd if found.get(p) != "MCP server"]

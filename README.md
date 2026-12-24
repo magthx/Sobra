@@ -67,6 +67,7 @@ Because these variables are inherited, anything you start from a shell an agent 
 - `--yes` only works with explicit PIDs, so there is no "stop everything" switch.
 - Right before stopping, the list is read again. A process that changed or got a parent is left alone.
 - The tree sobra is running in is never stopped.
+- Applications such as `explorer.exe`, terminals and editors are never listed as leftovers.
 - Only processes of your own user are considered. Administrator rights are not needed.
 - Arguments are hidden by default; control characters are removed from the output.
 
@@ -76,6 +77,7 @@ System services (systemd, launchd) are not treated as leftovers.
 
 ## Limits
 
+- Only a dev process or a headless browser can head a leftover. An orphaned application or agent binary is not listed, nor is what still runs under it.
 - "Orphan" means the parent no longer exists. A server you detached on purpose also shows up, and so can a terminal whose launcher was closed or restarted. Read before you confirm.
 - Which agent session started a process cannot be recovered after the parent is gone.
 - Matching is by program name, command line and agent variables, so expect some misses and false positives.

@@ -1,6 +1,3 @@
-First release. Finds the dev processes that outlived whatever started them and stops the ones you choose.
+**Fixes a serious bug in 0.2.0:** an application that lost its parent by design, such as `explorer.exe`, could be listed as a leftover because of something running under it, and `sobra stop` would have closed its whole tree. Only dev processes and headless browsers can head a tree now. Everyone on 0.2.0 should update.
 
-- `sobra` lists, `sobra stop` asks before stopping each process tree.
-- Recognises leftovers from Claude Code, Codex, Gemini CLI, Cursor, Copilot CLI, OpenCode, Aider and Windsurf. Only Claude Code has been tried with a real session.
-- Windows, Linux and macOS. Linux and macOS are covered by automated tests, not by daily use. The Intel macOS build is compiled but not run by the tests.
-- Binaries are not code-signed. Check them against `SHA256SUMS`.
+`sobra` lists dev processes that outlived whatever started them; `sobra stop` asks before stopping each tree. Windows, Linux and macOS. Only Claude Code has been tried with a real agent session. The Intel macOS build is compiled but not run by the tests. Binaries are not code-signed; check them against `SHA256SUMS`.
